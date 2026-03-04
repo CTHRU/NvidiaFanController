@@ -31,16 +31,12 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  * ____________________________________________________________________________
- * ----------------------------------------------------------------------------
- * "Zetus Lupetus" "Omelette du fromage" "You're killing me smalls" "Ugh As If"
- * "Hey. Listen!" "Do a barrel roll!" "Dear Darla, I hate your stinking guts."
- * "If we listen to each other's hearts. We'll find we're never too far apart."
- * ____________________________________________________________________________
 */
 
 #include "nvml.h"
 #include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -53,8 +49,11 @@
 #endif
 
 #define TEMP_THRESHOLD 2 // Degree celcius before action
-#define MIN_TEMP 55      // Lowest value from TempTargets
-#define MAX_TEMP 80      // Highest value from TempTargets
+#define MIN_TEMP 48      // Lowest value from TempTargets
+#define MAX_TEMP 84      // Highest value from TempTargets
+
+#define COOL_TEMP_TARGET 44 // The fans will stay on when cooling down until the OFF temperature is reached
+#define COOL_FAN_TARGET 20  // The fans will stay on at this target percentage until the OFF temperature is reached
 
 unsigned int FanSpeeds[MAX_TEMP - MIN_TEMP + 1];
 static unsigned int deviceCount = 0;
@@ -65,6 +64,7 @@ typedef struct {
   int id;
   unsigned int prevFanSpeed;
   unsigned int prevTemperature;
+  bool coolDown;
   nvmlDevice_t handle;
   unsigned int fanCount;
 } Device;
@@ -141,8 +141,11 @@ static unsigned int fanspeedFromT(const unsigned int temperature,
 }
 
 void precalcFanSpeeds(void) {
-  const unsigned int TempTargets[] = {55, 80};
-  const unsigned int FanTargets[] = {40, 100};
+  // const unsigned int TempTargets[] = {40, 42, 48, 55, 60, 70, 75, 80, 85};
+  // const unsigned int FanTargets[] =  {0,  20, 20, 40, 50, 60, 70, 80, 100};
+  const unsigned int TempTargets[] = {48, 49, 52, 54, 60, 70, 74, 80, 84};
+  const unsigned int FanTargets[] =  { 0, 20, 20, 30, 50, 60, 70, 80, 100};
+  
   const unsigned int CountTargets = sizeof(FanTargets) / sizeof(FanTargets[0]);
   // Compile time sanity checks. These are here to protect you
   _Static_assert(sizeof(TempTargets) / sizeof(TempTargets[0]) ==
@@ -219,12 +222,30 @@ void *deviceLoop(void *arg) {
       continue;
     }
 
+    bool cool_down = device->prevTemperature > temperature;
     unsigned int temp_diff = device->prevTemperature > temperature
                                  ? device->prevTemperature - temperature
                                  : temperature - device->prevTemperature;
     if (temp_diff >= TEMP_THRESHOLD) {
 
       unsigned int fanSpeed = getFanSpeed(temperature);
+      
+      if (fanSpeed < COOL_FAN_TARGET && cool_down && temperature > COOL_TEMP_TARGET) {
+        // Turn on cool down mode to further cool GPU until COOL_TEMP_TARGET
+        device->coolDown = true;
+
+      } else if (device->coolDown && (temperature <= COOL_TEMP_TARGET || temperature > MIN_TEMP)) {
+        // Turn off cool down mode if COOL_TEMP_TARGET reached or temperature rises above MIN_TEMP
+        device->coolDown = false;
+      }
+
+      if (device->coolDown)
+      {
+        fanSpeed = COOL_FAN_TARGET;
+        DEBUG_PRINT("Cooling down device: %d from %d->%d fans:%d\n", device->id, temperature, COOL_TEMP_TARGET, fanSpeed);
+        device->prevTemperature = temperature;
+      }
+
       if (device->prevFanSpeed != fanSpeed) {
         for (unsigned int i = 0; i < device->fanCount; i++) {
           result = nvmlDeviceSetFanSpeed_v2(device->handle, i, fanSpeed);
@@ -234,12 +255,13 @@ void *deviceLoop(void *arg) {
           }
         }
 
-        device->prevTemperature = temperature;
-        device->prevFanSpeed = fanSpeed;
-
         DEBUG_PRINT("Monitoring device: %d temp: %d->%d fans:%d@%d->%d\n",
                     device->id, device->prevTemperature, temperature,
                     device->fanCount, device->prevFanSpeed, fanSpeed);
+
+        device->prevTemperature = temperature;
+        device->prevFanSpeed = fanSpeed;
+
       }
     }
     usleep((temp_diff > 5) ? polling_interval / 2 : polling_interval);
@@ -290,6 +312,8 @@ void threadDevices() {
 int main(void) {
   signal(SIGINT, signal_handler);
   signal(SIGTERM, signal_handler);
+
+  DEBUG_PRINT("Starting fanController...\n");
 
   precalcFanSpeeds();
   nvmlStart();
